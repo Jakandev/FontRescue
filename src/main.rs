@@ -7,7 +7,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,7 +40,8 @@ struct Engine {
     installed: Mutex<Installed>,
     busy: Mutex<String>,
     last_fix: Mutex<f64>,
-    open_now: Mutex<HashMap<String, String>>,
+    /// "app\x01path" for every project currently handled — one entry per open window
+    open_now: Mutex<HashSet<String>>,
     toast: Mutex<Option<ToastData>>,
     toast_gen: AtomicU64,
     running: AtomicBool,
@@ -137,7 +138,7 @@ impl Engine {
             installed: Mutex::new(Installed::default()),
             busy: Mutex::new(String::new()),
             last_fix: Mutex::new(0.0),
-            open_now: Mutex::new(HashMap::new()),
+            open_now: Mutex::new(HashSet::new()),
             toast: Mutex::new(None),
             toast_gen: AtomicU64::new(0),
             running: AtomicBool::new(true),
@@ -621,9 +622,23 @@ fn show_toast(app: &AppHandle, engine: &Arc<Engine>, entry: &HistoryEntry) {
 // background watcher
 // ---------------------------------------------------------------------------
 
+/// Opt-in diagnostics: FONTRESCUE_TRACE=1 appends to %TEMP%\fontrescue-trace.log
+fn trace(msg: &str) {
+    if std::env::var("FONTRESCUE_TRACE").is_err() {
+        return;
+    }
+    use std::io::Write;
+    let path = std::env::temp_dir().join("fontrescue-trace.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
 fn watch_loop(app: AppHandle, engine: Arc<Engine>) {
+    trace("watch_loop: start");
     // read what Windows already has (fast), then index the archive in parallel
     engine.installed.lock().unwrap().refresh();
+    trace("watch_loop: installed refreshed");
     {
         let indexing = engine.clone();
         std::thread::spawn(move || indexing.index_library(false));
@@ -632,7 +647,9 @@ fn watch_loop(app: AppHandle, engine: Arc<Engine>) {
     while engine.running.load(Ordering::SeqCst) {
         // Which project is open in each Adobe app right now?
         let mut seen: Vec<(String, String)> = Vec::new();
-        for window in watcher::open_windows() {
+        let windows = watcher::open_windows();
+        trace(&format!("tick: {} adobe window(s)", windows.len()));
+        for window in windows {
             let Some(name) = watcher::project_name_from_title(&window.title) else {
                 continue;
             };
@@ -654,23 +671,31 @@ fn watch_loop(app: AppHandle, engine: Arc<Engine>) {
             }
         }
 
+        // One identity per open window: an app can legitimately have two windows
+        // (two After Effects instances), and keying by app name alone made them
+        // evict each other and re-run every tick.
+        let ids: Vec<String> = seen
+            .iter()
+            .map(|(app_name, key)| format!("{app_name}\u{1}{key}"))
+            .collect();
+
         // A project we have not already acted on this opening gets handled once —
         // even if the same project was fixed before. While it stays open, silence.
         for (app_name, key) in &seen {
-            let already = {
-                let open_now = engine.open_now.lock().unwrap();
-                open_now.get(app_name) == Some(key)
-            };
-            if already {
-                continue;
+            let id = format!("{app_name}\u{1}{key}");
+            if !engine.open_now.lock().unwrap().insert(id) {
+                continue; // already handled during this opening
             }
-            engine
-                .open_now
-                .lock()
-                .unwrap()
-                .insert(app_name.clone(), key.clone());
 
+            trace(&format!("handling {app_name} -> {key}"));
             if let Some(entry) = engine.handle_project(Path::new(key), app_name) {
+                trace(&format!(
+                    "handled {}: {} installed, {} missing, {} errors",
+                    entry.project,
+                    entry.installed.len(),
+                    entry.not_found.len(),
+                    entry.errors.len()
+                ));
                 let notify_missing = engine.store.lock().unwrap().settings.notify_missing;
                 if should_notify(&entry, notify_missing) {
                     show_toast(&app, &engine, &entry);
@@ -679,9 +704,7 @@ fn watch_loop(app: AppHandle, engine: Arc<Engine>) {
         }
 
         // forget projects that were closed, so reopening the same one notifies again
-        engine.open_now.lock().unwrap().retain(|app_name, path| {
-            seen.iter().any(|(a, p)| a == app_name && p == path)
-        });
+        engine.open_now.lock().unwrap().retain(|id| ids.contains(id));
 
         std::thread::sleep(Duration::from_secs(2));
     }
