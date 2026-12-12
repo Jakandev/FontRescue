@@ -68,20 +68,20 @@ do not run it.
 Verify the file you downloaded, in PowerShell:
 
 ```powershell
-Get-FileHash .\FontRescue_0.1.1_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\FontRescue_0.1.2_x64-setup.exe -Algorithm SHA256
 ```
 
 The result must be exactly:
 
 ```
-0b50784ef320d61130d68676b729bb5d6b341c73c7fb9e0c2d1671d89253b205
+c10b697884a3f6679ae0630ac175ecfdb64369b439bdd557513c28ac57707fce
 ```
 
 After installing, the program file `%LOCALAPPDATA%\FontRescue\FontRescue.exe` must have this
 SHA-256:
 
 ```
-f420284c5391ab13aca5a697374a464078a93b030a61d32b7fde06f454f4203f
+566106c800588a92df94f846e9b3c54b4b32f09cf103f455eacb9b91cadce698
 ```
 
 **If either fingerprint does not match, stop and delete the file — do not run it.** A mismatch

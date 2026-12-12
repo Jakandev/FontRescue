@@ -392,20 +392,88 @@ pub struct Installed {
     pub count: usize,
 }
 
+
+/// Font files Windows actually has registered, i.e. what Adobe can see.
+#[cfg(windows)]
+fn registered_font_files() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+
+    let sys = sys_font_dir();
+    let user = user_font_dir();
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    let from_registry = |hive, root: &Path| -> Vec<PathBuf> {
+        let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(
+            r"Software\Microsoft\Windows NT\CurrentVersion\Fonts",
+            KEY_READ,
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, _) in key.enum_values().flatten() {
+            let Ok(value) = key.get_value::<String, _>(&name) else { continue };
+            let named = Path::new(&value);
+            out.push(if named.is_absolute() { named.to_path_buf() } else { root.join(named) });
+        }
+        out
+    };
+
+    // machine-wide fonts live in %WINDIR%\Fonts; fall back to the folder if the
+    // registry read fails so a restricted machine still works
+    let mut machine = from_registry(HKEY_LOCAL_MACHINE, &sys);
+    if machine.is_empty() {
+        machine = font_files_in(&sys);
+    }
+    files.extend(machine);
+    files.extend(from_registry(HKEY_CURRENT_USER, &user));
+
+    // Adobe-managed folders are visible to Adobe apps without registration
+    for dir in adobe_font_dirs() {
+        files.extend(font_files_in(&dir));
+    }
+    files
+}
+
+#[cfg(not(windows))]
+fn registered_font_files() -> Vec<PathBuf> {
+    let mut files = font_files_in(&sys_font_dir());
+    for dir in adobe_font_dirs() {
+        files.extend(font_files_in(&dir));
+    }
+    files
+}
+
+fn font_files_in(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_font(p))
+        .collect()
+}
+
 impl Installed {
     pub fn refresh(&mut self) {
         let mut faces: Vec<Face> = Vec::new();
-        let mut folders = vec![sys_font_dir(), user_font_dir()];
-        folders.extend(adobe_font_dirs());
-        for folder in folders {
-            let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if is_font(&path) {
-                    faces.extend(read_faces(&path));
-                }
-            }
+
+        // A file sitting in the per-user font folder is NOT the same as an
+        // installed font: Windows only offers what is registered, and Adobe
+        // reports the rest as missing. Count registry entries, not file names.
+        for path in registered_font_files() {
+            faces.extend(read_faces(&path));
         }
+
+        let mut seen: Vec<String> = Vec::new();
+        faces.retain(|f| {
+            let key = format!("{}#{}", f.path.to_ascii_lowercase(), f.index);
+            if seen.contains(&key) {
+                false
+            } else {
+                seen.push(key);
+                true
+            }
+        });
         self.ps = faces.iter().map(|f| norm(&f.ps)).collect();
         self.pairs = faces.iter().map(|f| f.family_key()).collect();
         self.count = faces.len();
